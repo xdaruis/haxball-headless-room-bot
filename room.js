@@ -730,6 +730,7 @@ var matchOdds = null;                 // { red, blue } win probabilities frozen 
 var matchBets = new Map();            // auth → { auth, name, team, stake }
 var skipBids = new Map();             // auth → { amount, at }
 var skipUsedFor = new Map();          // auth → matchNumber the last used skip got them into
+var skipPlacedAuths = new Set();      // auths the queue put on a team via their bid; charged at kickoff if still on a team
 var reconnectHolds = new Map();       // auth → { player, team, position, timer } while a leaver may still reconnect
 var reconnectPaused = false;          // game paused by a reconnect hold; released by cancelFillWait
 var forfeitExemptLeaveIds = new Set();
@@ -1679,6 +1680,16 @@ function skipCommand(player, message) {
             room.sendAnnouncement('No skip bid to cancel.', player.id, errorColor, null, HaxNotification.CHAT);
             return;
         }
+        if (skipPlacedAuths.has(auth)) {
+            room.sendAnnouncement(
+                "Your skip already got you in — it's charged at kickoff.",
+                player.id,
+                errorColor,
+                null,
+                HaxNotification.CHAT
+            );
+            return;
+        }
         skipBids.delete(auth);
         room.sendAnnouncement(
             `🎟 Skip bid cancelled — ${current.amount}🪙 free again.`,
@@ -1737,20 +1748,41 @@ function skipCommand(player, message) {
     );
 }
 
-/** Spends the bid only where queue order put the player in; captain picks / Elo rebalance / live fills don't. */
-function consumeSkipBids(placedPlayers) {
+/**
+ * Marks bidders that queue order put on a team; captain picks / Elo rebalance / live fills don't count.
+ * Charging waits for kickoff: a pre-kickoff leave can rebuild the roster and bench them again.
+ */
+function markSkipPlacements(placedPlayers) {
     for (let p of placedPlayers) {
         var auth = getPlayerAuth(p);
         var bid = auth ? skipBids.get(auth) : null;
         if (!bid) continue;
+        skipPlacedAuths.add(auth);
+        room.sendAnnouncement(
+            `🎟 Your skip got you in — ${bid.amount}🪙 charged at kickoff`,
+            p.id,
+            infoColor,
+            null,
+            HaxNotification.CHAT
+        );
+    }
+}
+
+/** Kickoff: charge only marked bidders still on a team; a benched one keeps the bid and their place in line. */
+function chargeSkipPlacements() {
+    for (let auth of skipPlacedAuths) {
+        var bid = skipBids.get(auth);
+        var player = [...teamRed, ...teamBlue].find((p) => getPlayerAuth(p) === auth);
+        if (!bid || !player) continue;
         skipBids.delete(auth);
-        var record = loadPlayerRecord(auth, p.name);
+        var record = loadPlayerRecord(auth, player.name);
         record.coins = Math.max(0, getCoins(record) - bid.amount);
         savePlayerRecord(auth, record);
-        // The placed match starts as matchNumber + 1; bidding reopens once the one after it starts.
-        skipUsedFor.set(auth, matchNumber + 1);
-        room.sendAnnouncement(`🎟 Line skip used (−${bid.amount}🪙)`, p.id, successColor, null, HaxNotification.CHAT);
+        // Bidding reopens once the next match starts.
+        skipUsedFor.set(auth, matchNumber);
+        room.sendAnnouncement(`🎟 Line skip used (−${bid.amount}🪙)`, player.id, successColor, null, HaxNotification.CHAT);
     }
+    skipPlacedAuths.clear();
 }
 
 /** Room under 50% capacity — AFK can sit indefinitely while it's this quiet. Reads cached playersAll (refreshed by updateTeams on every join/leave/team event) instead of re-serializing the engine player list. */
@@ -1849,6 +1881,7 @@ function enterAfkMode(player, reconcile = true) {
     AFKQueuedSet.delete(player.id);
     AFKSet.add(player.id);
     skipBids.delete(getPlayerAuth(player));
+    skipPlacedAuths.delete(getPlayerAuth(player));
     startAfkTimers(player.id, player.admin);
     room.setPlayerTeam(player.id, Team.SPECTATORS);
     room.sendAnnouncement(
@@ -4346,6 +4379,7 @@ function compareSpecQueue(a, b) {
 /** Lobby only: map + teams + optional kickoff. */
 function arrangeRoster(winner) {
     updateTeams();
+    skipPlacedAuths.clear();
     var N = players.length;
     if (N === 0) {
         room.stopGame();
@@ -4389,7 +4423,7 @@ function arrangeRoster(winner) {
     }
     var playIds = new Set([...red, ...blue].map((p) => p.id));
     var spec = players.filter((p) => !playIds.has(p.id));
-    consumeSkipBids([...red, ...blue].filter((p) => !keptIds.has(p.id)));
+    markSkipPlacements([...red, ...blue].filter((p) => !keptIds.has(p.id)));
     applyingTeams = true;
     for (var rp of red) room.setPlayerTeam(rp.id, Team.RED);
     for (var bp of blue) room.setPlayerTeam(bp.id, Team.BLUE);
@@ -4410,6 +4444,7 @@ function arrangeRoster(winner) {
 
 /** Anti-snowball: silently rebalance both teams by Elo via snake draft. Bypasses winner-stay for one restart. */
 function rebalanceTeamsByElo() {
+    skipPlacedAuths.clear();
     var format = pendingRebalanceFormat;
     if (!format || !isRebalanceEligible(format)) {
         pendingRebalance = false;
@@ -4703,7 +4738,7 @@ function repairPreStartRoster() {
     var fills = spec.slice(0, need);
     var redFills = fills.slice(0, E - red.length);
     var blueFills = fills.slice(redFills.length);
-    consumeSkipBids(fills);
+    markSkipPlacements(fills);
     applyingTeams = true;
     for (var bp of benched) room.setPlayerTeam(bp.id, Team.SPECTATORS);
     for (var rp of redFills) room.setPlayerTeam(rp.id, Team.RED);
@@ -6715,6 +6750,7 @@ room.onPlayerLeave = function (player) {
     var wasBenched = captchaPending.has(player.id);
     clearAntiBotState(player.id);
     skipBids.delete(getPlayerAuth(player));
+    skipPlacedAuths.delete(getPlayerAuth(player));
     reconcileAfkTimers();
     handleVoteBanLeave(player);
     handleLineupChangeLeave(player);
@@ -6894,6 +6930,7 @@ room.onGameStart = function (byPlayer) {
     }
     currentMatchFormat = formatKeyFromTeamSizes();
     matchNumber++;
+    chargeSkipPlacements();
     matchBets.clear();
     matchOdds = currentMatchFormat && teamRed.length > 0 && teamBlue.length > 0
         ? computeKickoffOdds(currentMatchFormat)

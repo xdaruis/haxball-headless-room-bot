@@ -235,7 +235,7 @@ Coins are stored per auth in the stats record. They are only earned from ranked 
 | Bet returned | Draw, incomplete match, `!rr` / admin stop, or joining a team mid-match → the bet is returned |
 | Line skip | `!skip` (min **100**) or `!skip 250` bids to jump the spec queue. Bids are public, so others can outbid; the highest bid goes first (earlier bid on ties). Late-sub priority still comes first. In pick lobbies the skip makes you a captain |
 | Skip limits | Can't bid while first in line already, on a team, AFK or before passing the anti-bot check. No two skips in a row: after a skip is used, bidding reopens once the next match starts. `!skip cancel` drops the bid |
-| Reserved coins | An open bet or bid only reserves coins (`!coins` shows how many). Coins change at bet settlement, or when the skip actually puts you in a match through the queue (not through a captain's pick or the Elo rebalance). Leaving, going AFK, cancelling or a bot restart drops the bid without spending anything |
+| Reserved coins | An open bet or bid only reserves coins (`!coins` shows how many). Coins change at bet settlement, or at kickoff when the skip put you in through the queue (not through a captain's pick or the Elo rebalance) and you're still on a team. Benched again before kickoff → nothing is charged and the bid keeps its place. Once the skip has put you in, `!skip cancel` is refused until kickoff. Leaving, going AFK, cancelling or a bot restart drops the bid without spending anything |
 
 ---
 
