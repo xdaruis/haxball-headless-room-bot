@@ -89,7 +89,29 @@ var lastDiscordReminderAt = Date.now();
 var chatMinWins = typeof cfg.chatMinWins === 'number' ? cfg.chatMinWins : 2;
 var captchaSeconds = typeof cfg.captchaSeconds === 'number' ? cfg.captchaSeconds : 60;
 const CAPTCHA_MAX_ATTEMPTS = 3;
-var captchaPending = new Map(); // player id -> { code, attempts, timeout }; benched in spec until solved
+const CAPTCHA_REMIND_SECONDS = 15;
+/** Text-only messages re-send the prompt at most this often (bots spamming text just hit the timeout). */
+const CAPTCHA_REPROMPT_MIN_MS = 5000;
+// No per-player country in HaxBall, so the regional languages are all shown at once; the digits read the same everywhere.
+const CAPTCHA_PROMPT_LINES = [
+    (code) => `🇷🇴 Scrie ${code} în chat ca să joci`,
+    (code) => `🇷🇺 Напиши ${code} в чат, чтобы играть`,
+    (code) => `🇵🇱 Wpisz ${code} na czacie, aby grać`,
+    (code) => `🇭🇺 Írd be a chatbe: ${code}, hogy játszhass`,
+    (code) => `🇧🇬 Напиши ${code} в чата, за да играеш`,
+    (code) => `🇷🇸 Ukucaj ${code} u čet da igraš`,
+];
+// Plural forms assume the default chatMinWins of 2.
+const CHAT_LOCK_LINES = [
+    (n, wins) => `🔒 Chat unlocks after ${n} wins (you have ${wins}). Next message = kick. Commands work: !help`,
+    (n) => `🇷🇴 Chatul se deblochează după ${n} victorii. Următorul mesaj = kick.`,
+    (n) => `🇷🇺 Чат откроется после ${n} побед. Следующее сообщение = кик.`,
+    (n) => `🇵🇱 Czat odblokuje się po ${n} wygranych. Następna wiadomość = kick.`,
+    (n) => `🇭🇺 A chat ${n} győzelem után nyílik meg. A következő üzenet = kick.`,
+    (n) => `🇧🇬 Чатът се отключва след ${n} победи. Следващо съобщение = кик.`,
+    (n) => `🇷🇸 Čet se otključava posle ${n} pobede. Sledeća poruka = kick.`,
+];
+var captchaPending = new Map(); // player id -> { code, attempts, timeout, remind, deadline, lastPromptAt }; benched in spec until solved
 var captchaPassedAuths = new Set(); // until restart, so a reconnect is not asked again
 var chatLockWarned = new Set(); // player ids warned once; their next locked message kicks
 
@@ -4001,17 +4023,39 @@ function needsJoinCaptcha(player, record) {
 }
 
 function startJoinCaptcha(player) {
-    var timeout = setTimeout(() => {
-        if (captchaPending.has(player.id)) room.kickPlayer(player.id, 'Anti-bot check not solved in time', false);
+    var pending = {
+        code: String(1000 + getRandomInt(9000)),
+        attempts: 0,
+        deadline: Date.now() + captchaSeconds * 1000,
+        lastPromptAt: 0,
+        timeout: null,
+        remind: null,
+    };
+    pending.timeout = setTimeout(() => {
+        if (!captchaPending.has(player.id)) return;
+        clearInterval(pending.remind);
+        room.kickPlayer(player.id, 'Anti-bot check not solved in time', false);
     }, captchaSeconds * 1000);
-    captchaPending.set(player.id, { code: String(1000 + getRandomInt(9000)), attempts: 0, timeout });
+    // A single prompt scrolls away under join spam or goes unread; repeat it until solved.
+    pending.remind = setInterval(() => sendJoinCaptchaPrompt(player), CAPTCHA_REMIND_SECONDS * 1000);
+    captchaPending.set(player.id, pending);
 }
 
-function sendJoinCaptchaPrompt(player) {
+function buildCaptchaPrompt(code, secondsLeft, header = '') {
+    return [
+        ...(header ? [header] : []),
+        `🤖 ANTI-BOT — type ${code} in chat to play (${secondsLeft}s)`,
+        ...CAPTCHA_PROMPT_LINES.map((line) => line(code)),
+    ].join('\n');
+}
+
+function sendJoinCaptchaPrompt(player, header = '') {
     var pending = captchaPending.get(player.id);
     if (!pending) return;
+    pending.lastPromptAt = Date.now();
+    var secondsLeft = Math.max(0, Math.ceil((pending.deadline - Date.now()) / 1000));
     room.sendAnnouncement(
-        `🤖 Anti-bot check: type ${pending.code} in chat within ${captchaSeconds}s to stay.\nYou'll wait in spec until then.`,
+        buildCaptchaPrompt(pending.code, secondsLeft, header),
         player.id,
         warningColor,
         FONT_FORMAT.bold,
@@ -4023,8 +4067,11 @@ function sendJoinCaptchaPrompt(player) {
 function handleCaptchaAnswer(player, message) {
     var pending = captchaPending.get(player.id);
     if (!pending) return false;
-    if (message.trim() === pending.code) {
+    // Digits only, so "4821.", "4 8 2 1" or "cod 4821" pass.
+    var digits = message.replace(/\D/g, '');
+    if (digits === pending.code) {
         clearTimeout(pending.timeout);
+        clearInterval(pending.remind);
         captchaPending.delete(player.id);
         var auth = authArray[player.id]?.[0];
         if (auth) captchaPassedAuths.add(auth);
@@ -4035,23 +4082,24 @@ function handleCaptchaAnswer(player, message) {
             FONT_FORMAT.bold,
             HaxNotification.CHAT
         );
+        sendJoinWelcome(player);
         updateTeams();
         handlePlayersJoin();
+        return true;
+    }
+    // Greetings or "?" from someone who can't read the prompt are not tries; only a wrong number is.
+    if (digits === '') {
+        if (Date.now() - pending.lastPromptAt >= CAPTCHA_REPROMPT_MIN_MS) sendJoinCaptchaPrompt(player);
         return true;
     }
     pending.attempts++;
     if (pending.attempts >= CAPTCHA_MAX_ATTEMPTS) {
         clearTimeout(pending.timeout);
+        clearInterval(pending.remind);
         room.kickPlayer(player.id, 'Anti-bot check failed', false);
         return true;
     }
-    room.sendAnnouncement(
-        `❌ Wrong code. Type ${pending.code} to stay (${CAPTCHA_MAX_ATTEMPTS - pending.attempts} tries left).`,
-        player.id,
-        errorColor,
-        FONT_FORMAT.bold,
-        HaxNotification.MENTION
-    );
+    sendJoinCaptchaPrompt(player, `❌ ${pending.attempts}/${CAPTCHA_MAX_ATTEMPTS}`);
     return true;
 }
 
@@ -4071,7 +4119,7 @@ function blockLockedChat(player) {
     }
     chatLockWarned.add(player.id);
     room.sendAnnouncement(
-        `🔒 Chat unlocks after ${chatMinWins} wins (you have ${wins}). Commands still work: !help\n⚠️ Next message = kick.`,
+        CHAT_LOCK_LINES.map((line) => line(chatMinWins, wins)).join('\n'),
         player.id,
         errorColor,
         FONT_FORMAT.bold,
@@ -4082,6 +4130,7 @@ function blockLockedChat(player) {
 
 function clearAntiBotState(playerId) {
     clearTimeout(captchaPending.get(playerId)?.timeout);
+    clearInterval(captchaPending.get(playerId)?.remind);
     captchaPending.delete(playerId);
     chatLockWarned.delete(playerId);
 }
@@ -6638,7 +6687,8 @@ room.onPlayerJoin = function (player) {
     var joinCaptcha = needsJoinCaptcha(player, joinRecord);
     if (joinCaptcha) startJoinCaptcha(player);
     updateTeams();
-    sendJoinWelcome(player, joinRecord);
+    // Unverified players see only the anti-bot prompt; the welcome follows once they solve it.
+    if (!joinCaptcha) sendJoinWelcome(player, joinRecord);
     updateAdmins();
     if (masterSet.has(player.auth)) {
         room.sendAnnouncement(
