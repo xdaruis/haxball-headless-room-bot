@@ -91,6 +91,8 @@ cp config.example.json config.json
 | `fetchRecording` | Upload `.hbr2` replays to Discord when a game ends |
 | `teamSize` | Target players per team for auto-balance (e.g. `3` for 3v3; works for any format you configure) |
 | `chooseTimeSeconds` | Captain pick timeout (seconds) before kick for not picking |
+| `chatMinWins` | Total wins (1v1 + 2v2 + 3v3) needed before a player can use public, team, or private chat (default `2`). `0` = off |
+| `captchaSeconds` | Seconds a 0-win player has to type the join anti-bot code (default `60`). `0` = off |
 | `maxAdmins` | Max player-admins in the room |
 | `disableBans` | Disable ban command when `true` |
 | `debugMode` | Disables in-match idle AFK kick when `true` |
@@ -288,6 +290,8 @@ Ignores are stored by HaxBall auth, so they survive reconnects, renames, and bot
 | **Voteban** | Needs **4+** players on different networks. Target: `!voteban #ID`. Others type `!yes` within **45s**. Success → **5 min** ban. **3 min** cooldown between votes. Same-network alts count as one vote. AFK players do not count toward the quorum. |
 | **Rejoin abuse** | Leave **twice within 3 minutes** → **3 min** temp ban (stops lobby flicker from rage-rejoin). |
 | **IP cap** | Max **4** connections from the same IP; extras are kicked. |
+| **Anti-bot check** | A player with **0 wins** gets a private 4-digit code on join and must type it within `captchaSeconds`. Until then they wait in spec: never picked into a match, not counted for the lobby format or voteban quorum. **3** wrong tries or the timeout → kick. Solved players are remembered until the bot restarts. Masters and admins skip it. |
+| **Chat lock** | Public, team (`t …`), and private (`@@name …`) chat unlock after `chatMinWins` total wins. The first locked message gets a private warning; the next one is a kick (the team isn't forfeited). Commands and captain picks always work. Masters and admins are exempt. Anti-bot kicks count toward the rejoin limit, so a bot that keeps coming back gets the 3 min ban. |
 | **Whois** | Masters can inspect alts / shared conn / ranks with `!whois #ID`. |
 | **Perm admins** | `!setpermadmin` / `!removeadmin` write the `admins` array in `config.json`. |
 

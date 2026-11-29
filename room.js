@@ -85,6 +85,13 @@ const DISCORD_REMINDER_MATCHES = 4;
 const DISCORD_REMINDER_MINUTES = 15;
 var matchesSinceDiscordReminder = 0;
 var lastDiscordReminderAt = Date.now();
+// Anti-bot: spam bots arrive on fresh auths with 0 wins. 0 disables either check.
+var chatMinWins = typeof cfg.chatMinWins === 'number' ? cfg.chatMinWins : 2;
+var captchaSeconds = typeof cfg.captchaSeconds === 'number' ? cfg.captchaSeconds : 60;
+const CAPTCHA_MAX_ATTEMPTS = 3;
+var captchaPending = new Map(); // player id -> { code, attempts, timeout }; benched in spec until solved
+var captchaPassedAuths = new Set(); // until restart, so a reconnect is not asked again
+var chatLockWarned = new Set(); // player ids warned once; their next locked message kicks
 
 var defaultSlowMode = 0.5;
 var chooseModeSlowMode = 1;
@@ -2053,7 +2060,7 @@ function registerLeaveForRejoinGuard(player) {
 function distinctConns(playerList, excludeConn) {
     var conns = new Set();
     for (var p of playerList) {
-        if (AFKSet.has(p.id)) continue;
+        if (AFKSet.has(p.id) || captchaPending.has(p.id)) continue;
         var conn = getPlayerConn(p);
         if (conn == null) continue;
         if (excludeConn != null && conn === excludeConn) continue;
@@ -3649,6 +3656,104 @@ function slowModeFunction(player, message) {
     return false;
 }
 
+/* ANTI-BOT */
+
+function isAntiBotExempt(player) {
+    return getRole(player) >= Role.ADMIN_TEMP;
+}
+
+function needsJoinCaptcha(player, record) {
+    if (captchaSeconds <= 0 || isAntiBotExempt(player)) return false;
+    if (player.auth && captchaPassedAuths.has(player.auth)) return false;
+    return totalWins(record) === 0;
+}
+
+function startJoinCaptcha(player) {
+    var timeout = setTimeout(() => {
+        if (captchaPending.has(player.id)) room.kickPlayer(player.id, 'Anti-bot check not solved in time', false);
+    }, captchaSeconds * 1000);
+    captchaPending.set(player.id, { code: String(1000 + getRandomInt(9000)), attempts: 0, timeout });
+}
+
+function sendJoinCaptchaPrompt(player) {
+    var pending = captchaPending.get(player.id);
+    if (!pending) return;
+    room.sendAnnouncement(
+        `🤖 Anti-bot check: type ${pending.code} in chat within ${captchaSeconds}s to stay.\nYou'll wait in spec until then.`,
+        player.id,
+        warningColor,
+        FONT_FORMAT.bold,
+        HaxNotification.MENTION
+    );
+}
+
+/** True when the message was a captcha attempt. Kick paths keep the entry so the player stays benched until onPlayerLeave. */
+function handleCaptchaAnswer(player, message) {
+    var pending = captchaPending.get(player.id);
+    if (!pending) return false;
+    if (message.trim() === pending.code) {
+        clearTimeout(pending.timeout);
+        captchaPending.delete(player.id);
+        var auth = authArray[player.id]?.[0];
+        if (auth) captchaPassedAuths.add(auth);
+        room.sendAnnouncement(
+            `✅ Verified — welcome!` + (chatMinWins > 0 ? ` Chat unlocks after ${chatMinWins} wins; commands work now.` : ''),
+            player.id,
+            successColor,
+            FONT_FORMAT.bold,
+            HaxNotification.CHAT
+        );
+        updateTeams();
+        handlePlayersJoin();
+        return true;
+    }
+    pending.attempts++;
+    if (pending.attempts >= CAPTCHA_MAX_ATTEMPTS) {
+        clearTimeout(pending.timeout);
+        room.kickPlayer(player.id, 'Anti-bot check failed', false);
+        return true;
+    }
+    room.sendAnnouncement(
+        `❌ Wrong code. Type ${pending.code} to stay (${CAPTCHA_MAX_ATTEMPTS - pending.attempts} tries left).`,
+        player.id,
+        errorColor,
+        FONT_FORMAT.bold,
+        HaxNotification.MENTION
+    );
+    return true;
+}
+
+/** True when the chat message is blocked: the first locked message warns, the next one kicks. */
+function blockLockedChat(player) {
+    if (chatMinWins <= 0 || isAntiBotExempt(player)) return false;
+    // An unrecognised pick text falls through to chat, so a captain's typo must not kick mid-pick.
+    if (chooseMode && (player.id === teamRed[0]?.id || player.id === teamBlue[0]?.id)) return false;
+    var record = loadPlayerRecordFor(player);
+    var wins = record ? totalWins(record) : 0;
+    if (wins >= chatMinWins) return false;
+    if (chatLockWarned.has(player.id)) {
+        // onPlayerLeave runs before onPlayerKicked: mark now so the team is not forfeited, same as an admin kick.
+        forfeitExemptLeaveIds.add(player.id);
+        room.kickPlayer(player.id, `Chat locked until ${chatMinWins} wins`, false);
+        return true;
+    }
+    chatLockWarned.add(player.id);
+    room.sendAnnouncement(
+        `🔒 Chat unlocks after ${chatMinWins} wins (you have ${wins}). Commands still work: !help\n⚠️ Next message = kick.`,
+        player.id,
+        errorColor,
+        FONT_FORMAT.bold,
+        HaxNotification.MENTION
+    );
+    return true;
+}
+
+function clearAntiBotState(playerId) {
+    clearTimeout(captchaPending.get(playerId)?.timeout);
+    captchaPending.delete(playerId);
+    chatLockWarned.delete(playerId);
+}
+
 /* PLAYER FUNCTIONS */
 
 /* Rebuild teamRed / teamBlue / teamSpec from room. Call on join, leave, team change, and before bot team buttons — not onGameTick. Admin UI drags fire onPlayerTeamChange too. */
@@ -3659,7 +3764,7 @@ function updateTeams() {
     teamBlue = [];
     teamSpec = [];
     for (let p of playersAll) {
-        if (AFKSet.has(p.id)) continue;
+        if (AFKSet.has(p.id) || captchaPending.has(p.id)) continue;
         players.push(p);
         if (p.team == Team.RED) teamRed.push(p);
         else if (p.team == Team.BLUE) teamBlue.push(p);
@@ -4761,6 +4866,10 @@ function savePlayerRecord(auth, record) {
 
 function hasPlayedAnyFormat(record) {
     return MATCH_FORMATS.some((f) => record.formats[f].games > 0);
+}
+
+function totalWins(record) {
+    return MATCH_FORMATS.reduce((sum, f) => sum + (record.formats[f]?.wins ?? 0), 0);
 }
 
 function normalizeFormatArg(arg) {
@@ -6067,8 +6176,11 @@ room.onPlayerJoin = function (player) {
             `${player.name}** [${authArray[player.id][0]}] {${authArray[player.id][1]}}`,
         username: roomName,
     });
-    updateTeams();
     var joinRecord = loadPlayerRecord(player.auth, player.name);
+    // Before updateTeams so an unverified player is benched from the first roster pass (never auto-picked or auto-admined).
+    var joinCaptcha = needsJoinCaptcha(player, joinRecord);
+    if (joinCaptcha) startJoinCaptcha(player);
+    updateTeams();
     sendJoinWelcome(player, joinRecord);
     updateAdmins();
     if (masterSet.has(player.auth)) {
@@ -6092,6 +6204,7 @@ room.onPlayerJoin = function (player) {
     } else {
         announcePlayerJoin(player, joinRecord);
     }
+    if (joinCaptcha) sendJoinCaptchaPrompt(player);
     var sameAuthCheck = playersAll.filter((p) => p.id != player.id && authArray[p.id][0] == player.auth);
     if (sameAuthCheck.length > 0 && !debugMode) {
         var oldPlayerArray = playersAll.filter((p) => p.id != player.id && authArray[p.id][0] == player.auth);
@@ -6118,6 +6231,17 @@ room.onPlayerTeamChange = function (changedPlayer, byPlayer) {
         room.setPlayerTeam(changedPlayer.id, Team.SPECTATORS);
         room.sendAnnouncement(
             `${changedPlayer.name} is AFK`,
+            null,
+            errorColor,
+            null,
+            HaxNotification.CHAT
+        );
+        return;
+    }
+    if (captchaPending.has(changedPlayer.id) && changedPlayer.team != Team.SPECTATORS) {
+        room.setPlayerTeam(changedPlayer.id, Team.SPECTATORS);
+        room.sendAnnouncement(
+            `${changedPlayer.name} must pass the anti-bot check first`,
             null,
             errorColor,
             null,
@@ -6155,6 +6279,7 @@ room.onPlayerLeave = function (player) {
     AFKQueuedSet.delete(player.id);
     AFKSet.delete(player.id);
     clearAfkState(player.id);
+    clearAntiBotState(player.id);
     reconcileAfkTimers();
     handleVoteBanLeave(player);
     handleLineupChangeLeave(player);
@@ -6229,6 +6354,7 @@ room.onPlayerChat = function (player, message) {
             username: roomName,
         });
     }
+    if (handleCaptchaAnswer(player, message)) return false;
     if (msgArray[0][0] == '!') {
         let command = getCommand(msgArray[0].slice(1).toLowerCase());
         if (command != false && commands[command].roles <= getRole(player)) commands[command].function(player, message);
@@ -6243,17 +6369,18 @@ room.onPlayerChat = function (player, message) {
         return false;
     }
     if (msgArray[0].toLowerCase() == 't') {
-        teamChat(player, message);
+        if (!blockLockedChat(player)) teamChat(player, message);
         return false;
     }
     if (msgArray[0].substring(0, 2) === '@@') {
-        playerChat(player, message);
+        if (!blockLockedChat(player)) playerChat(player, message);
         return false;
     }
     if (chooseMode && teamRed.length * teamBlue.length != 0) {
         var choosingMessageCheck = chooseModeFunction(player, message);
         if (choosingMessageCheck) return false;
     }
+    if (blockLockedChat(player)) return false;
     if (slowMode > 0) {
         var filter = slowModeFunction(player, message);
         if (filter) return false;

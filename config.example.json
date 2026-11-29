@@ -22,6 +22,8 @@
   "afkMaxDurationMinutes": 30,
   "afkCooldownMinutes": 10,
   "chooseTimeSeconds": 10,
+  "chatMinWins": 2,
+  "captchaSeconds": 60,
   "maxAdmins": 0,
   "disableBans": true,
   "debugMode": false,
