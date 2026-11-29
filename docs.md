@@ -188,6 +188,7 @@ Stats and Elo are stored per format: **`1x1`**, **`2x2`**, **`3x3`**. A match on
 | Early leave | Leave **inside** the grace window → player is removed from the Elo roster for that match (no ranked penalty, match can continue) |
 | Draw / OT expire | Golden-goal OT times out → draw announcement; **Elo unchanged** |
 | Streak rebalance | Every **3** wins in a row on a full even lobby → next match teams are snake-drafted by Elo (winner-stay skipped once) |
+| MVP | 2v2 / 3v3 only. Best player on the winning side by `3·goals + 2·assists + 2·clean sheet − 2·own goals`; needs a score of at least **3** (ties → more goals, then more playtime). Shown in the Elo summary, counted per format (`!mvps`), worth **+10** coins. No MVP on a draw, an unranked same-network match or a format-broken match |
 
 Chat filters like `!elo 2x2`, `!wins 3x3`, `!stats 1x1` select the format. Omit the format to use the current lobby/live format.
 
@@ -201,7 +202,7 @@ Typical public-room loop:
 
 1. **Winner-stay** — winning side keeps red slots (blue winners move to red).
 2. **Captain pick** — when extras sit in spec (e.g. 7 players for 3v3), each side starts with one captain and picks until teams are full.
-3. **Kickoff** — ranked announcement shows the live format.
+3. **Kickoff** — ranked announcement shows the live format and the win odds from team-average Elo (e.g. `🔴 64% ×1.56 · 🔵 36% ×2.78`), which spectators can bet on.
 
 ### Captain pick
 
@@ -222,6 +223,20 @@ After regulation ends tied, `drawTimeLimit` minutes of golden-goal OT run (defau
 - While the room is under **50%** capacity, AFK can sit indefinitely; once the room fills past half, `afkMaxDurationMinutes` applies. When it runs out the player gets a mention warning to type `!afk` and is kicked if they don't within **60s**. AFK players are never moved into a match automatically.
 - Kickoff freeze has its own warn / forfeit timers (`kickoffAfk*`).
 
+### Coins, bets & line skip
+
+Coins are stored per auth in the stats record. They are only earned from ranked matches, so a fresh alt has nothing to bet or bid.
+
+| Rule | Detail |
+|------|--------|
+| Income | **+5** per counted ranked game, **+5** extra for a win, **+10** for MVP. New players start at **0**. Leavers, shielded late subs, same-network (unranked) and format-broken matches earn nothing |
+| Bets | Spectators only: `!bet red 50` / `!bet blue 20`. **10–200** coins, one bet per match. Bets close at the first goal or after **30s** of match time. Refused if your network has a player on the field |
+| Odds | Fixed at kickoff from team-average Elo. Payout = stake × 1 / win chance, with the chance clamped to 15–85% (max ~6.7×). A win pays the profit; a loss takes the stake |
+| Bet returned | Draw, incomplete match, `!rr` / admin stop, or joining a team mid-match → the bet is returned |
+| Line skip | `!skip` (min **100**) or `!skip 250` bids to jump the spec queue. Bids are public, so others can outbid; the highest bid goes first (earlier bid on ties). Late-sub priority still comes first. In pick lobbies the skip makes you a captain |
+| Skip limits | Can't bid while first in line already, on a team, AFK or before passing the anti-bot check. No two skips in a row: after a skip is used, bidding reopens once the next match starts. `!skip cancel` drops the bid |
+| Reserved coins | An open bet or bid only reserves coins (`!coins` shows how many). Coins change at bet settlement, or when the skip actually puts you in a match through the queue (not through a captain's pick or the Elo rebalance). Leaving, going AFK, cancelling or a bot restart drops the bid without spending anything |
+
 ---
 
 ## Commands
@@ -241,6 +256,10 @@ Type `!help` in the room for the live list; `!help <command>` for details. Compa
 | `!rename` | Change leaderboard display name |
 | `!games` `!wins` `!goals` `!assists` `!cs` `!playtime` | Top-5 boards (optional format) |
 | `!elo` / `!rank` | Top-5 Elo (optional format) |
+| `!mvps` / `!mvp` | Top-5 match MVPs (optional format) |
+| `!coins` / `!bal` | Your coins and how much is reserved |
+| `!bet` | Odds + your bet; `!bet red\|blue <coins>` (spectators, first 30s) |
+| `!skip` | Bid coins to jump the spec queue (`!skip 250`, `!skip cancel`) |
 | `!ranks` | Elo tier thresholds |
 | `!top` | Leaderboard overview |
 | `!voteban` / `!vb` | Start a vote ban (`!voteban #ID`) |

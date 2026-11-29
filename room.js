@@ -295,6 +295,20 @@ const ELO_FORFEIT_LEAVER_MULT = 1 + (ELO_DIVISION_SPAN / ELO_FORFEIT_SPAN_REF);
 const ELO_FORFEIT_WINNER_MULT = 1 - 0.5 * (ELO_DIVISION_SPAN / ELO_FORFEIT_SPAN_REF);
 /** Late sub who loses after playing less than this share of the match jumps the spec queue next match. */
 const SUB_PRIORITY_MAX_SHARE = 0.5;
+/** Coins come only from counted ranked matches, so fresh alts start with nothing to bet or bid. */
+const COINS_PER_GAME = 5;
+const COINS_PER_WIN = 5;
+const COINS_PER_MVP = 10;
+/** MVP score = 3·goals + 2·assists + 2·CS − 2·own goals; below this nobody stood out enough. */
+const MVP_MIN_SCORE = 3;
+const BET_MIN_STAKE = 10;
+const BET_MAX_STAKE = 200;
+/** Bets close at the first goal or after this much match time, whichever comes first. */
+const BET_WINDOW_SECONDS = 30;
+/** Win probability is clamped before computing payouts, capping a bet at ~6.7× its stake. */
+const BET_ODDS_MIN = 0.15;
+const BET_ODDS_MAX = 0.85;
+const SKIP_MIN_BID = 100;
 /** A mid-match leaver who rejoins within this window goes back to his team at his last position (match paused meanwhile). */
 const RECONNECT_HOLD_SECONDS = 5;
 const LOL_TIERS = [
@@ -481,6 +495,39 @@ Your stats. !stats or !stats 1x1 / 2x2 / 3x3`,
         roles: Role.PLAYER,
         desc: `Top 5 Elo. Uses lobby format if omitted. Optional: !elo 2x2`,
         function: statsLeaderboardCommand,
+    },
+    mvps: {
+        aliases: ['mvp'],
+        roles: Role.PLAYER,
+        desc: `Top 5 match MVPs (2x2 / 3x3). Optional: !mvps 3x3`,
+        function: statsLeaderboardCommand,
+    },
+    coins: {
+        aliases: ['bal', 'wallet'],
+        roles: Role.PLAYER,
+        desc: `
+Your coins. Earn +${COINS_PER_GAME} per ranked game, +${COINS_PER_WIN} per win, +${COINS_PER_MVP} for MVP.
+Spend them on !bet and !skip.`,
+        function: coinsCommand,
+    },
+    bet: {
+        aliases: [],
+        roles: Role.PLAYER,
+        desc: `
+Spectators only. Bet coins on a team at the kickoff odds.
+!bet red 50 · !bet blue 20 · !bet — odds and your bet
+${BET_MIN_STAKE}-${BET_MAX_STAKE} coins, one bet per match, closes at the first goal or after ${BET_WINDOW_SECONDS}s.
+Draw or cancelled match → bet returned.`,
+        function: betCommand,
+    },
+    skip: {
+        aliases: ['skipline'],
+        roles: Role.PLAYER,
+        desc: `
+Bid coins to jump the spec queue. Highest bid goes first.
+!skip (${SKIP_MIN_BID}) · !skip 250 — raise · !skip cancel
+Coins are only spent when the skip puts you in a match. No two skips in a row.`,
+        function: skipCommand,
     },
     ranks: {
         aliases: ['tiers'],
@@ -677,6 +724,12 @@ var formatBrokenMatch = false;
 var matchLeavers = [];
 var matchSubAuths = new Set();        // auths that joined a team after the forfeit grace window
 var subPriorityIds = new Set();       // ids of late subs who lost — first in the pool on the next arrange
+// Bets and skip bids only reserve coins; the record changes at settlement / skip use, so a restart or leave loses nothing.
+var matchNumber = 0;                  // ++ on every game start; skip cooldown is measured in matches
+var matchOdds = null;                 // { red, blue } win probabilities frozen at kickoff
+var matchBets = new Map();            // auth → { auth, name, team, stake }
+var skipBids = new Map();             // auth → { amount, at }
+var skipUsedFor = new Map();          // auth → matchNumber the last used skip got them into
 var reconnectHolds = new Map();       // auth → { player, team, position, timer } while a leaver may still reconnect
 var reconnectPaused = false;          // game paused by a reconnect hold; released by cancelFillWait
 var forfeitExemptLeaveIds = new Set();
@@ -1399,6 +1452,7 @@ function statsLeaderboardCommand(player, message) {
     var parts = message.split(/ +/);
     var key = parts[0].substring(1).toLowerCase();
     if (key === 'rank') key = 'elo';
+    if (key === 'mvp') key = 'mvps';
     var formatFilter = normalizeFormatArg(parts[1]) || (key === 'elo' ? getPlayerMatchFormat(player) : null);
     printRankings(key, player.id, formatFilter);
 }
@@ -1454,6 +1508,249 @@ function topCommand(player, message) {
         return;
     }
     printFormatTop(formatFilter, player.id);
+}
+
+function coinsCommand(player, message) {
+    var auth = getPlayerAuth(player);
+    if (!auth) return;
+    var coins = getCoins(loadPlayerRecord(auth, player.name));
+    var reserved = reservedCoins(auth);
+    room.sendAnnouncement(
+        `🪙 ${coins} coins` + (reserved > 0 ? ` · ${reserved} reserved (bet/skip)` : '') + `\n` +
+            `Earn: +${COINS_PER_GAME} per ranked game · +${COINS_PER_WIN} win · +${COINS_PER_MVP} MVP\n` +
+            `Spend: !bet red|blue <coins> (spec) · !skip [coins] (min ${SKIP_MIN_BID})`,
+        player.id,
+        infoColor,
+        null,
+        HaxNotification.CHAT
+    );
+}
+
+function teamEmoji(team) {
+    return team === Team.RED ? '🔴' : '🔵';
+}
+
+function betSideFromArg(arg) {
+    var lower = (arg || '').toLowerCase();
+    if (lower === 'red' || lower === 'r') return Team.RED;
+    if (lower === 'blue' || lower === 'b') return Team.BLUE;
+    return null;
+}
+
+function betOddsForTeam(odds, team) {
+    return team === Team.RED ? odds.red : odds.blue;
+}
+
+/** Caller must check a game is running — room.getScores() is null when stopped. */
+function betsOpen() {
+    return !endGameVariable && game.goals.length === 0 && room.getScores().time < BET_WINDOW_SECONDS;
+}
+
+function betCommand(player, message) {
+    var msgArray = message.split(/ +/).slice(1);
+    var auth = getPlayerAuth(player);
+    if (!auth) return;
+    var noMatch = matchOdds == null || gameState === State.STOP;
+    if (msgArray.length === 0) {
+        var bet = matchBets.get(auth);
+        var lines = noMatch
+            ? ['🎲 No match to bet on right now.']
+            : [
+                `🎲 Odds  ${formatOddsLine(matchOdds)}`,
+                bet
+                    ? `Your bet: ${bet.stake}🪙 on ${teamEmoji(bet.team)}`
+                    : betsOpen()
+                        ? `!bet red|blue <${BET_MIN_STAKE}-${BET_MAX_STAKE}> — spectators only`
+                        : 'Bets closed for this match.',
+            ];
+        lines.push(`🪙 ${availableCoins(auth)} free · !coins`);
+        room.sendAnnouncement(lines.join('\n'), player.id, infoColor, null, HaxNotification.CHAT);
+        return;
+    }
+    var side = betSideFromArg(msgArray[0]);
+    var stake = Number(msgArray[1]);
+    var error = null;
+    if (side == null || !Number.isInteger(stake)) {
+        error = `Usage: !bet red|blue <${BET_MIN_STAKE}-${BET_MAX_STAKE}>  e.g. !bet red 50`;
+    } else if (noMatch) {
+        error = 'No match to bet on right now.';
+    } else if (!betsOpen()) {
+        error = `Bets closed — they close at the first goal or after ${BET_WINDOW_SECONDS}s.`;
+    } else if (player.team !== Team.SPECTATORS) {
+        error = 'Only spectators can bet.';
+    } else if (matchBets.has(auth)) {
+        error = 'One bet per match.';
+    } else if (stake < BET_MIN_STAKE || stake > BET_MAX_STAKE) {
+        error = `Bet between ${BET_MIN_STAKE} and ${BET_MAX_STAKE} coins.`;
+    } else {
+        updateTeams();
+        var conn = getPlayerConn(player);
+        var available = availableCoins(auth);
+        if (conn && [...teamRed, ...teamBlue].some((p) => getPlayerConn(p) === conn)) {
+            error = "Can't bet on a match your network is playing in.";
+        } else if (stake > available) {
+            error = `Not enough coins — ${available} free. Earn coins by playing: !coins`;
+        }
+    }
+    if (error) {
+        room.sendAnnouncement(error, player.id, errorColor, null, HaxNotification.CHAT);
+        return;
+    }
+    matchBets.set(auth, { auth, name: player.name, team: side, stake });
+    var payout = Math.floor(stake * betMultiplier(betOddsForTeam(matchOdds, side)));
+    room.sendAnnouncement(
+        `🎲 ${stake}🪙 on ${teamEmoji(side)} · pays ${payout} if ${side === Team.RED ? 'red' : 'blue'} wins`,
+        player.id,
+        successColor,
+        null,
+        HaxNotification.CHAT
+    );
+    room.sendAnnouncement(
+        `🎲 ${player.name} bet on ${teamEmoji(side)}`,
+        null,
+        announcementColor,
+        null,
+        HaxNotification.NONE
+    );
+}
+
+/** Freezes the bets synchronously so onGameStop never sees them; record I/O is deferred off the tick. */
+function settleBets(winner) {
+    var bets = [...matchBets.values()];
+    var odds = matchOdds;
+    matchBets.clear();
+    matchOdds = null;
+    if (bets.length === 0 || odds == null) return;
+    var valid = winner !== Team.SPECTATORS && isRankedGameComplete();
+    setTimeout(() => {
+        if (!valid) {
+            for (let bet of bets) sendPrivateToAuth(bet.auth, '🎲 Bet returned — no result', infoColor);
+            return;
+        }
+        var won = 0;
+        var lost = 0;
+        for (let bet of bets) {
+            var record = loadPlayerRecord(bet.auth, bet.name);
+            var coins = getCoins(record);
+            if (bet.team === winner) {
+                var profit = Math.floor(bet.stake * betMultiplier(betOddsForTeam(odds, bet.team))) - bet.stake;
+                record.coins = coins + profit;
+                won++;
+                sendPrivateToAuth(bet.auth, `🎲 Bet won: +${profit}🪙 (balance ${record.coins})`, successColor);
+            } else {
+                record.coins = Math.max(0, coins - bet.stake);
+                lost++;
+                sendPrivateToAuth(bet.auth, `🎲 Bet lost: −${bet.stake}🪙 (balance ${record.coins})`, warningColor);
+            }
+            savePlayerRecord(bet.auth, record);
+        }
+        room.sendAnnouncement(
+            `🎲 Bets: ${won} won · ${lost} lost`,
+            null,
+            announcementColor,
+            null,
+            HaxNotification.NONE
+        );
+    }, 0);
+}
+
+function returnOpenBets(reason) {
+    for (let bet of matchBets.values()) sendPrivateToAuth(bet.auth, `🎲 Bet returned — ${reason}`, infoColor);
+    matchBets.clear();
+}
+
+function skipBidRank(auth) {
+    var own = skipBids.get(auth);
+    var rank = 1;
+    for (let [otherAuth, bid] of skipBids) {
+        if (otherAuth === auth) continue;
+        if (bid.amount > own.amount || (bid.amount === own.amount && bid.at < own.at)) rank++;
+    }
+    return rank;
+}
+
+function skipCommand(player, message) {
+    var arg = message.split(/ +/)[1]?.toLowerCase();
+    var auth = getPlayerAuth(player);
+    if (!auth) return;
+    var current = skipBids.get(auth);
+    if (arg === 'cancel') {
+        if (!current) {
+            room.sendAnnouncement('No skip bid to cancel.', player.id, errorColor, null, HaxNotification.CHAT);
+            return;
+        }
+        skipBids.delete(auth);
+        room.sendAnnouncement(
+            `🎟 Skip bid cancelled — ${current.amount}🪙 free again.`,
+            player.id,
+            infoColor,
+            null,
+            HaxNotification.CHAT
+        );
+        return;
+    }
+    if (arg == null && current) {
+        room.sendAnnouncement(
+            `🎟 Your bid: ${current.amount}🪙 · #${skipBidRank(auth)} of ${skipBids.size} bidders\n` +
+                `!skip <more> to raise · !skip cancel`,
+            player.id,
+            infoColor,
+            null,
+            HaxNotification.CHAT
+        );
+        return;
+    }
+    var amount = arg == null ? SKIP_MIN_BID : Number(arg);
+    var error = null;
+    if (!Number.isInteger(amount)) {
+        error = `Usage: !skip [coins] (min ${SKIP_MIN_BID}) · !skip cancel`;
+    } else if (player.team !== Team.SPECTATORS || AFKSet.has(player.id) || captchaPending.has(player.id)) {
+        error = 'Only spectators waiting in line can skip.';
+    } else if (skipUsedFor.has(auth) && skipUsedFor.get(auth) >= matchNumber) {
+        error = 'No two skips in a row — wait for the next match to start.';
+    } else if (amount < SKIP_MIN_BID) {
+        error = `Minimum bid is ${SKIP_MIN_BID}🪙.`;
+    } else if (current && amount <= current.amount) {
+        error = `Raise above your bid of ${current.amount}🪙, or !skip cancel.`;
+    } else {
+        var available = availableCoins(auth);
+        if (amount - (current?.amount ?? 0) > available) {
+            error = `Not enough coins — ${available} free. Earn coins by playing: !coins`;
+        } else if (!current) {
+            updateTeams();
+            if (teamSpec.slice().sort(compareSpecQueue)[0]?.id === player.id) {
+                error = "You're already first in line.";
+            }
+        }
+    }
+    if (error) {
+        room.sendAnnouncement(error, player.id, errorColor, null, HaxNotification.CHAT);
+        return;
+    }
+    skipBids.set(auth, { amount, at: current?.at ?? Date.now() });
+    room.sendAnnouncement(
+        `🎟 ${player.name} bids ${amount}🪙 to skip the line (!skip <more> to outbid)`,
+        null,
+        announcementColor,
+        null,
+        HaxNotification.CHAT
+    );
+}
+
+/** Spends the bid only where queue order put the player in; captain picks / Elo rebalance / live fills don't. */
+function consumeSkipBids(placedPlayers) {
+    for (let p of placedPlayers) {
+        var auth = getPlayerAuth(p);
+        var bid = auth ? skipBids.get(auth) : null;
+        if (!bid) continue;
+        skipBids.delete(auth);
+        var record = loadPlayerRecord(auth, p.name);
+        record.coins = Math.max(0, getCoins(record) - bid.amount);
+        savePlayerRecord(auth, record);
+        // The placed match starts as matchNumber + 1; bidding reopens once the one after it starts.
+        skipUsedFor.set(auth, matchNumber + 1);
+        room.sendAnnouncement(`🎟 Line skip used (−${bid.amount}🪙)`, p.id, successColor, null, HaxNotification.CHAT);
+    }
 }
 
 /** Room under 50% capacity — AFK can sit indefinitely while it's this quiet. Reads cached playersAll (refreshed by updateTeams on every join/leave/team event) instead of re-serializing the engine player list. */
@@ -1551,6 +1848,7 @@ function startAfkTimers(playerId, isAdmin) {
 function enterAfkMode(player, reconcile = true) {
     AFKQueuedSet.delete(player.id);
     AFKSet.add(player.id);
+    skipBids.delete(getPlayerAuth(player));
     startAfkTimers(player.id, player.admin);
     room.setPlayerTeam(player.id, Team.SPECTATORS);
     room.sendAnnouncement(
@@ -3406,6 +3704,7 @@ function endGame(winner) {
     }
     markSubPriority(winner, scores.time);
     scheduleRankedStats();
+    settleBets(winner);
     // Queued after the ranked results timer so the reminder prints below them.
     setTimeout(maybeRemindDiscord, 0);
 }
@@ -4034,9 +4333,13 @@ function canUseWinnerStay(winner) {
     return winSide.length > 0;
 }
 
-/** Spec queue order: late-sub priority first, then longest wait in spec. */
+/** Spec queue order: late-sub priority first, then highest skip bid (earliest on ties), then longest wait in spec. */
 function compareSpecQueue(a, b) {
+    var bidA = skipBids.get(getPlayerAuth(a));
+    var bidB = skipBids.get(getPlayerAuth(b));
     return Number(subPriorityIds.has(b.id)) - Number(subPriorityIds.has(a.id)) ||
+        (bidB?.amount ?? 0) - (bidA?.amount ?? 0) ||
+        (bidA?.at ?? 0) - (bidB?.at ?? 0) ||
         (lastSpecTime.get(a.id) || 0) - (lastSpecTime.get(b.id) || 0);
 }
 
@@ -4086,6 +4389,7 @@ function arrangeRoster(winner) {
     }
     var playIds = new Set([...red, ...blue].map((p) => p.id));
     var spec = players.filter((p) => !playIds.has(p.id));
+    consumeSkipBids([...red, ...blue].filter((p) => !keptIds.has(p.id)));
     applyingTeams = true;
     for (var rp of red) room.setPlayerTeam(rp.id, Team.RED);
     for (var bp of blue) room.setPlayerTeam(bp.id, Team.BLUE);
@@ -4399,6 +4703,7 @@ function repairPreStartRoster() {
     var fills = spec.slice(0, need);
     var redFills = fills.slice(0, E - red.length);
     var blueFills = fills.slice(redFills.length);
+    consumeSkipBids(fills);
     applyingTeams = true;
     for (var bp of benched) room.setPlayerTeam(bp.id, Team.SPECTATORS);
     for (var rp of redFills) room.setPlayerTeam(rp.id, Team.RED);
@@ -4740,6 +5045,7 @@ function emptyFormatStats() {
         assists: 0,
         CS: 0,
         ownGoals: 0,
+        mvps: 0,
         elo: ELO_DEFAULT,
     };
 }
@@ -4749,7 +5055,7 @@ function newPlayerRecord(playerName) {
     for (let f of MATCH_FORMATS) {
         formats[f] = emptyFormatStats();
     }
-    return { playerName: playerName, formats: formats, ladderVersion: LADDER_VERSION };
+    return { playerName: playerName, formats: formats, ladderVersion: LADDER_VERSION, coins: 0 };
 }
 
 function legacyDivisionToNewIndex(divLabel) {
@@ -4872,6 +5178,31 @@ function hasPlayedAnyFormat(record) {
 
 function totalWins(record) {
     return MATCH_FORMATS.reduce((sum, f) => sum + (record.formats[f]?.wins ?? 0), 0);
+}
+
+/* COINS */
+
+function getCoins(record) {
+    return record.coins ?? 0;
+}
+
+/** Coins held by an open bet or skip bid — not spendable elsewhere until released. */
+function reservedCoins(auth) {
+    return (skipBids.get(auth)?.amount ?? 0) + (matchBets.get(auth)?.stake ?? 0);
+}
+
+function availableCoins(auth) {
+    return getCoins(loadPlayerRecord(auth, '')) - reservedCoins(auth);
+}
+
+function onlinePlayerByAuth(auth) {
+    return playersAll.find((p) => getPlayerAuth(p) === auth) ?? null;
+}
+
+function sendPrivateToAuth(auth, message, color) {
+    var player = onlinePlayerByAuth(auth);
+    if (player == null) return;
+    room.sendAnnouncement(message, player.id, color, null, HaxNotification.CHAT);
 }
 
 function normalizeFormatArg(arg) {
@@ -5177,6 +5508,29 @@ function averageTeamEloFromRecords(players, format, recordByAuth) {
     return count > 0 ? sum / count : ELO_DEFAULT;
 }
 
+function computeKickoffOdds(format) {
+    var recordByAuth = new Map();
+    for (let player of [...teamRed, ...teamBlue]) {
+        var auth = getPlayerAuth(player);
+        if (auth) recordByAuth.set(auth, { record: loadPlayerRecord(auth, player.name) });
+    }
+    var redElo = averageTeamEloFromRecords(teamRed, format, recordByAuth);
+    var blueElo = averageTeamEloFromRecords(teamBlue, format, recordByAuth);
+    // haxStandardEloP1(a, b) is the expected score of the side rated b.
+    var pRed = haxStandardEloP1(blueElo, redElo);
+    return { red: pRed, blue: 1 - pRed };
+}
+
+function betMultiplier(p) {
+    return 1 / Math.min(BET_ODDS_MAX, Math.max(BET_ODDS_MIN, p));
+}
+
+function formatOddsLine(odds) {
+    var redPct = Math.round(odds.red * 100);
+    return `🔴 ${redPct}% ×${betMultiplier(odds.red).toFixed(2)}` +
+        ` · 🔵 ${100 - redPct}% ×${betMultiplier(odds.blue).toFixed(2)}`;
+}
+
 function eloTrustFactorFromRecords(players, format, recordByAuth) {
     if (players.length < 1) return 1;
     var sum = 0;
@@ -5386,6 +5740,7 @@ function applyRankedStats(snapshot) {
         return;
     }
 
+    var mvp = null;
     if (snapshot.lastWinner !== Team.SPECTATORS) {
         var winnerIsRed = snapshot.lastWinner === Team.RED;
         var winners = winnerIsRed ? countedRed : countedBlue;
@@ -5442,11 +5797,59 @@ function applyRankedStats(snapshot) {
                 applyEloChange(player, !leaverByAuth.has(getPlayerAuth(player)), loserTeamElo, loserTrust);
             }
         }
+        mvp = pickMatchMvp(snapshot, winners.filter((p) => !leaverByAuth.has(getPlayerAuth(p))));
     }
+
+    var coinNotices = [];
+    function awardMatchCoins(player, team) {
+        var entry = getEntry(player);
+        if (!entry || leaverByAuth.has(entry.auth)) return;
+        var isMvp = mvp != null && mvp.auth === entry.auth;
+        var earned = COINS_PER_GAME + (wonMatch(entry.auth, team) ? COINS_PER_WIN : 0) + (isMvp ? COINS_PER_MVP : 0);
+        entry.record.coins = getCoins(entry.record) + earned;
+        if (isMvp) {
+            var fs = entry.record.formats[matchFormat];
+            fs.mvps = (fs.mvps ?? 0) + 1;
+        }
+        coinNotices.push({ auth: entry.auth, earned, balance: entry.record.coins });
+    }
+    for (let player of countedRed) awardMatchCoins(player, Team.RED);
+    for (let player of countedBlue) awardMatchCoins(player, Team.BLUE);
 
     saveAllRecords();
     finalizeRankedEloChanges(eloChanges, matchFormat, recordByAuth);
-    announceRankedResults(eloChanges, matchFormat, snapshot.forfeitReason, { shieldedSubNames });
+    announceRankedResults(eloChanges, matchFormat, snapshot.forfeitReason, { shieldedSubNames, mvp });
+    for (let notice of coinNotices) {
+        sendPrivateToAuth(
+            notice.auth,
+            `🪙 +${notice.earned} coins (balance ${notice.balance}) · !bet · !skip`,
+            successColor
+        );
+    }
+}
+
+/** Best performer on the winning side; none in 1x1 (the winner would always be it). */
+function pickMatchMvp(snapshot, winners) {
+    if (snapshot.matchFormat === '1x1') return null;
+    var best = null;
+    for (let player of winners) {
+        var auth = getPlayerAuth(player);
+        if (!auth) continue;
+        var stats = snapshot.playerStatsByAuth[auth] || emptyPlayerMatchStats();
+        var cs = snapshot.cleanSheetAuths.includes(auth);
+        var score = 3 * stats.goals + 2 * stats.assists + (cs ? 2 : 0) - 2 * stats.ownGoals;
+        var candidate = { auth, name: player.name, goals: stats.goals, assists: stats.assists, cs, score, playtime: stats.playtime };
+        if (
+            best == null ||
+            candidate.score > best.score ||
+            (candidate.score === best.score && candidate.goals > best.goals) ||
+            (candidate.score === best.score && candidate.goals === best.goals && candidate.playtime > best.playtime)
+        ) {
+            best = candidate;
+        }
+    }
+    if (best == null || best.score < MVP_MIN_SCORE) return null;
+    return { auth: best.auth, name: best.name, goals: best.goals, assists: best.assists, cs: best.cs };
 }
 
 function finalizeRankedEloChanges(changes, format, recordByAuth) {
@@ -5491,6 +5894,10 @@ function announceRankedResults(changes, format, forfeitReasonLabel, options = {}
     }
     if (options.shieldedSubNames?.length) {
         lines.push(`🛡 Sub, no loss: ${options.shieldedSubNames.join(', ')}`);
+    }
+    if (options.mvp) {
+        var m = options.mvp;
+        lines.push(`⭐ MVP ${m.name} · ${m.goals}G ${m.assists}A${m.cs ? ' · CS' : ''} · +${COINS_PER_MVP}🪙`);
     }
     room.sendAnnouncement(
         lines.join('\n'),
@@ -5677,6 +6084,7 @@ function printRankings(statKey, id = 0, formatFilter = null) {
         cs: 'Clean sheets',
         playtime: 'Play time',
         games: 'Games',
+        mvps: 'MVPs',
     };
     var label = statLabels[statKey] || statKey.charAt(0).toUpperCase() + statKey.slice(1);
     if (formatFilter) label += ` · ${formatFilter}`;
@@ -5984,7 +6392,7 @@ function printPlayerRecord(record, formatFilter = null, auth = null) {
             `── ${record.playerName} · ${formatFilter} ──\n\n` +
             `Rank     ${formatRankDisplay(rank, elo)}\n` +
             `Record   ${fs.wins}W - ${losses}L (${fs.winrate})\n` +
-            `Goals    ${fs.goals}  ·  Assists ${fs.assists}  ·  CS ${fs.CS}\n` +
+            `Goals    ${fs.goals}  ·  Assists ${fs.assists}  ·  CS ${fs.CS}  ·  MVP ${fs.mvps ?? 0}\n` +
             `${formatProgressHint(elo, rankOpts)}\n\n` +
             `💡 ${LEADERBOARD_TOP_HINT}`
         );
@@ -6273,6 +6681,16 @@ room.onPlayerTeamChange = function (changedPlayer, byPlayer) {
                 statsRoster.push(changedPlayer);
                 if (changedAuth && game.scores.time >= forfeitGraceSeconds) markLateSub(changedPlayer, changedAuth);
             }
+            if (changedAuth && matchBets.has(changedAuth)) {
+                matchBets.delete(changedAuth);
+                room.sendAnnouncement(
+                    '🎲 Bet cancelled — you joined a team',
+                    changedPlayer.id,
+                    infoColor,
+                    null,
+                    HaxNotification.CHAT
+                );
+            }
         }
     }
     handleActivityPlayerTeamChange(changedPlayer);
@@ -6296,6 +6714,7 @@ room.onPlayerLeave = function (player) {
     clearAfkState(player.id);
     var wasBenched = captchaPending.has(player.id);
     clearAntiBotState(player.id);
+    skipBids.delete(getPlayerAuth(player));
     reconcileAfkTimers();
     handleVoteBanLeave(player);
     handleLineupChangeLeave(player);
@@ -6474,9 +6893,17 @@ room.onGameStart = function (byPlayer) {
         teamBlueStats.push(player);
     }
     currentMatchFormat = formatKeyFromTeamSizes();
+    matchNumber++;
+    matchBets.clear();
+    matchOdds = currentMatchFormat && teamRed.length > 0 && teamBlue.length > 0
+        ? computeKickoffOdds(currentMatchFormat)
+        : null;
     if (currentMatchFormat) {
         room.sendAnnouncement(
-            `⚔ Ranked ${currentMatchFormat} match — Elo & stats count for ${currentMatchFormat} only`,
+            `⚔ Ranked ${currentMatchFormat} match — Elo & stats count for ${currentMatchFormat} only` +
+                (matchOdds
+                    ? `\n🎲 ${formatOddsLine(matchOdds)} — specs: !bet red|blue <coins> (first ${BET_WINDOW_SECONDS}s)`
+                    : ''),
             null,
             announcementColor,
             null,
@@ -6496,6 +6923,9 @@ room.onGameStop = function (byPlayer) {
     clearReconnectHolds();
     rosterQueue.cancel();
     if (byPlayer != null) clearTimeout(startTimeout);
+    // endGame already settled a finished match; anything left was stopped early (rr, admin stop, abort).
+    if (matchBets.size > 0) returnOpenBets('match cancelled');
+    matchOdds = null;
     game.rec = room.stopRecording();
     if (
         !cancelGameVariable && game.playerComp[0].length + game.playerComp[1].length > 0 &&
