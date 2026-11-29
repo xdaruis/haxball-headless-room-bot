@@ -4862,6 +4862,8 @@ function loadPlayerRecordFromRaw(auth, raw, playerName) {
 
 function savePlayerRecord(auth, record) {
     localStorage.setItem(auth, JSON.stringify(record));
+    if (auth.length === 43) indexPlayerRecord(auth, record);
+    statsVersion++;
 }
 
 function hasPlayedAnyFormat(record) {
@@ -4939,16 +4941,19 @@ function ladderDivIndex(elo) {
     );
 }
 
-function parseStoredPlayerRecord(raw) {
-    try {
-        return JSON.parse(raw);
-    } catch (e) {
-        return null;
-    }
-}
-
 /** GM+ candidate pools per format, kept in memory so post-match updates never rescan the DB. */
 var challengerCandidatesByFormat = Object.fromEntries(MATCH_FORMATS.map((f) => [f, new Map()]));
+
+// Leaderboards read this in-memory copy of every record: a full DB scan + JSON.parse per command freezes the room (~100 ms at 50k players).
+var statsIndex = new Map(); // auth -> { playerName, formats } (same shape as a record)
+var statsVersion = 0; // bumped on every save; boardCache entries from an older version are stale
+var boardCache = new Map(); // board key -> { version, rows }
+
+function indexPlayerRecord(auth, record) {
+    var formats = {};
+    for (let f of MATCH_FORMATS) formats[f] = { ...record.formats[f] };
+    statsIndex.set(auth, { playerName: record.playerName, formats });
+}
 
 function challengerCandidateEntry(format, record) {
     var fs = record?.formats?.[format];
@@ -4968,13 +4973,13 @@ function recomputeChallengerSet(format) {
     challengerAuthsByFormat[format] = next;
 }
 
-/** Startup only: single full pass over all records. */
-function rebuildChallengerSets() {
+/** Startup only: single full pass over all records that fills statsIndex and the challenger pools. */
+function rebuildStatsIndex() {
     for (let f of MATCH_FORMATS) challengerCandidatesByFormat[f] = new Map();
     for (var [auth, raw] of localStorage.entries()) {
         if (auth.length !== 43) continue;
-        var record = parseStoredPlayerRecord(raw);
-        if (!record) continue;
+        var record = loadPlayerRecordFromRaw(auth, raw, '');
+        indexPlayerRecord(auth, record);
         for (let f of MATCH_FORMATS) {
             var elo = challengerCandidateEntry(f, record);
             if (elo != null) challengerCandidatesByFormat[f].set(auth, elo);
@@ -5614,26 +5619,40 @@ function hasFormatStat(record, statKey, formatFilter) {
     return (fs[statKey] ?? 0) > 0;
 }
 
+/** Top 5 rows of a board; recomputed from statsIndex only after a stats save. */
+function getCachedBoard(boardKey, computeSorted) {
+    var cached = boardCache.get(boardKey);
+    if (cached?.version === statsVersion) return cached.rows;
+    var rows = computeSorted().slice(0, 5);
+    boardCache.set(boardKey, { version: statsVersion, rows });
+    return rows;
+}
+
 function printRankings(statKey, id = 0, formatFilter = null) {
-    var leaderboard = [];
     statKey = statKey == 'cs' ? 'CS' : statKey;
     if (statKey === 'elo' && !formatFilter) formatFilter = getLobbyMatchFormat();
-    for (var [key, raw] of localStorage.entries()) {
-        if (key.length == 43) {
-            var record = loadPlayerRecordFromRaw(key, raw, '');
+    var leaderboard = getCachedBoard(`${statKey}|${formatFilter}`, () => {
+        var rows = [];
+        for (var [key, record] of statsIndex) {
             if (statKey === 'elo' && !formatFilter) continue;
             if (statKey === 'elo' && record.formats[formatFilter].games < ELO_PLACEMENT_GAMES) continue;
             if (!hasFormatStat(record, statKey, formatFilter)) continue;
             var value = getRecordStatValue(record, statKey, formatFilter);
             if (value > 0 || (statKey === 'games' && hasPlayedAnyFormat(record))) {
                 if (statKey === 'elo') {
-                    leaderboard.push({ name: record.playerName, value, auth: key });
+                    rows.push({ name: record.playerName, value, auth: key });
                 } else {
-                    leaderboard.push([record.playerName, value]);
+                    rows.push([record.playerName, value]);
                 }
             }
         }
-    }
+        rows.sort(function (a, b) {
+            var av = a.value ?? a[1];
+            var bv = b.value ?? b[1];
+            return bv - av;
+        });
+        return rows;
+    });
     if (leaderboard.length < 1) {
         if (id != 0) {
             room.sendAnnouncement(
@@ -5650,11 +5669,6 @@ function printRankings(statKey, id = 0, formatFilter = null) {
         }
         return;
     }
-    leaderboard.sort(function (a, b) {
-        var av = a.value ?? a[1];
-        var bv = b.value ?? b[1];
-        return bv - av;
-    });
     var statLabels = {
         elo: 'Elo',
         wins: 'Wins',
@@ -5692,13 +5706,12 @@ function printRankings(statKey, id = 0, formatFilter = null) {
 }
 
 function printFormatTop(formatFilter, id = 0) {
-    var leaderboard = [];
-    for (var [key, raw] of localStorage.entries()) {
-        if (key.length == 43) {
-            var record = loadPlayerRecordFromRaw(key, raw, '');
+    var leaderboard = getCachedBoard(`top|${formatFilter}`, () => {
+        var rows = [];
+        for (var record of statsIndex.values()) {
             var fs = record.formats[formatFilter];
             if (fs.games > 0) {
-                leaderboard.push({
+                rows.push({
                     name: record.playerName,
                     wins: fs.wins,
                     games: fs.games,
@@ -5707,7 +5720,11 @@ function printFormatTop(formatFilter, id = 0) {
                 });
             }
         }
-    }
+        rows.sort(function (a, b) {
+            return b.wins - a.wins || b.games - a.games || b.goals - a.goals;
+        });
+        return rows;
+    });
     if (leaderboard.length == 0) {
         if (id != 0) {
             room.sendAnnouncement(
@@ -5720,9 +5737,6 @@ function printFormatTop(formatFilter, id = 0) {
         }
         return;
     }
-    leaderboard.sort(function (a, b) {
-        return b.wins - a.wins || b.games - a.games || b.goals - a.goals;
-    });
     var limit = Math.min(5, leaderboard.length);
     var lines = [`── ${formatFilter} wins top ${limit} ──`];
     for (let i = 0; i < limit; i++) {
@@ -6216,7 +6230,8 @@ room.onPlayerJoin = function (player) {
     }
     lastSpecTime.set(player.id, Date.now());
     reconcileAfkTimers();
-    handlePlayersJoin();
+    // A benched join changes no roster; skipping it stops bot floods from restarting the pre-kickoff countdown.
+    if (!joinCaptcha) handlePlayersJoin();
     if (gameState !== State.STOP) {
         setTimeout(() => sendLiveMatchSpecNotice(player), 150);
     }
@@ -6279,6 +6294,7 @@ room.onPlayerLeave = function (player) {
     AFKQueuedSet.delete(player.id);
     AFKSet.delete(player.id);
     clearAfkState(player.id);
+    var wasBenched = captchaPending.has(player.id);
     clearAntiBotState(player.id);
     reconcileAfkTimers();
     handleVoteBanLeave(player);
@@ -6286,7 +6302,10 @@ room.onPlayerLeave = function (player) {
     checkCaptainLeave(player);
     var exemptForfeit = forfeitExemptLeaveIds.has(player.id);
     forfeitExemptLeaveIds.delete(player.id);
-    if (canHoldForReconnect(player, exemptForfeit)) {
+    if (wasBenched) {
+        // Spec-only and never in `players`: nothing to re-balance, and the pre-kickoff countdown must not restart.
+        updateTeams();
+    } else if (canHoldForReconnect(player, exemptForfeit)) {
         startReconnectHold(player);
         updateTeams();
         updateAdmins();
@@ -6671,4 +6690,4 @@ room.onGameTick = function () {
 };
 
 migrateAllPlayerLadderRecords();
-rebuildChallengerSets();
+rebuildStatsIndex();
